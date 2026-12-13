@@ -10,8 +10,11 @@ REPO=https://github.com/pengchujin/aerial-tv
 
 git ls-remote --exit-code --tags "$REPO" "refs/tags/$REF" > /dev/null
 rm -rf src
-git clone --depth 1 --branch "$REF" "$REPO" src
+git -c advice.detachedHead=false clone --depth 1 --branch "$REF" "$REPO" src
 cd src
+# git am commits; runners have no git identity configured.
+git config user.name "aerial-tv-mitv CI"
+git config user.email "aerial-tv-mitv-ci@users.noreply.github.com"
 # series: one patch file name per line, applied in order. git am fails loudly on a
 # conflict — rebase the patches onto the new upstream tag locally, then push.
 while IFS= read -r p; do
