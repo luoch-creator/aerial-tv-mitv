@@ -40,7 +40,8 @@ jobs:
           java-version: 17
           cache: gradle
 
-      - uses: android-actions/setup-android@v3
+      # No SDK setup step: ubuntu runners ship an Android SDK with accepted licenses, and AGP
+      # fetches the platform it needs (android-actions/setup-android@v3 fails on its 'tools' default).
 
       - name: Stable signing key (secret DEBUG_KEYSTORE_B64 → ~/.android/debug.keystore)
         env:
