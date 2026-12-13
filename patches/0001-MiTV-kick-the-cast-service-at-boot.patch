@@ -1,0 +1,119 @@
+From ae7fd09a87e730fc23595470dfbbae96363741de Mon Sep 17 00:00:00 2001
+From: luo <luo@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:02:15 +0800
+Subject: [PATCH] MiTV: kick the cast service at boot
+
+PatchWall's boot flow enables Xiaomi's disabled preinstalled apps and sends
+com.xiaomi.milink.action.START_AIRKAN to start the Airkan TVBox service
+(issue #1800, with adb diagnostics). With Aerial as Home PatchWall never
+runs, so the cast app stays dead until the stock launcher has been opened
+once. BootReceiver now sends that broadcast once per boot, feature-detected
+on the cast package; the packages themselves still have to be enabled once
+over adb, which an app cannot do.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ .../java/app/orchard/tv/guard/BootReceiver.kt |  5 ++
+ .../java/app/orchard/tv/system/MitvAirkan.kt  | 67 +++++++++++++++++++
+ 2 files changed, 72 insertions(+)
+ create mode 100644 app/src/main/java/app/orchard/tv/system/MitvAirkan.kt
+
+diff --git a/app/src/main/java/app/orchard/tv/guard/BootReceiver.kt b/app/src/main/java/app/orchard/tv/guard/BootReceiver.kt
+index d751f14..5ec6a9b 100644
+--- a/app/src/main/java/app/orchard/tv/guard/BootReceiver.kt
++++ b/app/src/main/java/app/orchard/tv/guard/BootReceiver.kt
+@@ -6,6 +6,7 @@ import android.content.Intent
+ import android.os.SystemClock
+ import app.orchard.tv.MainActivity
+ import app.orchard.tv.system.DiagLog
++import app.orchard.tv.system.MitvAirkan
+ import kotlin.concurrent.thread
+ 
+ /**
+@@ -40,6 +41,10 @@ class BootReceiver : BroadcastReceiver() {
+         GuardSetup.ensureEnabled(context)
+         if (action == Intent.ACTION_LOCKED_BOOT_COMPLETED) return
+         GuardSetup.rescanIfMissing(context)
++        // PatchWall starts Xiaomi's cast service as part of its own boot flow; with Aerial as
++        // Home it never runs, so the kick happens here instead (MitvAirkan's comment). Before the
++        // returns below: the cast service should come up even when the TV starts on an input.
++        MitvAirkan.kick(context)
+         // Also when Aerial is the default Home: some firmwares start their own launcher at boot
+         // regardless (Skyworth/Coolita 8R145, issue #43).
+         // A guard that is already running looks at what is in front before taking Home: by the time
+diff --git a/app/src/main/java/app/orchard/tv/system/MitvAirkan.kt b/app/src/main/java/app/orchard/tv/system/MitvAirkan.kt
+new file mode 100644
+index 0000000..22f3aa6
+--- /dev/null
++++ b/app/src/main/java/app/orchard/tv/system/MitvAirkan.kt
+@@ -0,0 +1,67 @@
++package app.orchard.tv.system
++
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageManager
++
++/**
++ * Starts Xiaomi's cast receiver at boot, so phone casting finds the TV without the stock
++ * launcher ever having run.
++ *
++ * The firmware ships the cast app disabled (`enabled=2`, `lastDisabledCaller: com.mitv.tvhome`),
++ * and PatchWall's boot flow enables a fixed list of preinstalled apps and then starts their
++ * services: on MiTV4A (Android 6) its "LaunchOtherAppsUtils" enables the packages and sends
++ * `com.xiaomi.milink.action.START_AIRKAN`, which brings up the Airkan TVBox service
++ * (issue #1800, with full adb diagnostics). With Aerial as Home, PatchWall never runs, so the
++ * cast app stays dead until the stock launcher has been opened once — which is exactly the
++ * state a replaced launcher leaves the TV in.
++ *
++ * Only the enable step needs shell privileges (`pm enable`, done once over adb by the user);
++ * what an app can do is send the broadcast that starts the service, and this does it once per
++ * boot from the boot receiver. Everything is feature-detected: on a TV without the cast app
++ * nothing is sent, so other brands, Mi Box and Lite are untouched. Not verified on a real TV
++ * yet; the DiagLog line below shows in logcat whether and to whom the broadcast went.
++ *
++ * If a firmware's cast does not come back with this, open the stock launcher once and compare
++ * `adb shell logcat -d | grep -iE 'LaunchOtherAppsUtils|START_AIRKAN'`: it shows the recipe that
++ * firmware's PatchWall actually uses, and the constants here get adjusted to match.
++ */
++object MitvAirkan {
++    /** Xiaomi's launcher; installed even when Aerial is Home. */
++    private const val PATCHWALL = "com.mitv.tvhome"
++
++    /** The cast app (Airkan TVBox); phone casting finds the TV through its service. */
++    const val AIRKAN = "com.duokan.airkan.tvbox"
++
++    /** The action PatchWall sends after enabling the preinstalled apps (issue #1800). */
++    private const val START_AIRKAN = "com.xiaomi.milink.action.START_AIRKAN"
++
++    /**
++     * Sends [START_AIRKAN] to [AIRKAN] when that app is installed and enabled.
++     *
++     * Cheap and harmless to repeat, so it needs no state of its own. `FLAG_INCLUDE_STOPPED_PACKAGES`
++     * matters: enabling a package force-stops it (issue #1800's "Force stopping ... pkg changed"),
++     * and broadcasts are not delivered to a stopped app without this flag — which is how PatchWall
++     * reaches the freshly enabled app, and why it is set here too. A broadcast to a disabled app
++     * is never delivered; the log line then says what to do about it.
++     */
++    fun kick(context: Context) {
++        val pm = context.packageManager
++        val app = runCatching { pm.getApplicationInfo(AIRKAN, 0) }.getOrNull() ?: return
++        if (runCatching { pm.getApplicationInfo(PATCHWALL, 0) }.isFailure) {
++            // Not Xiaomi firmware: something else ships a package by this name, leave it alone.
++            return
++        }
++        if (!app.enabled) {
++            DiagLog.i("mitv airkan: $AIRKAN is disabled; enable the cast packages once over adb (`pm enable $AIRKAN`), then reboot")
++            return
++        }
++        // PatchWall addresses the package explicitly (issue #1800), so a receiver that is not
++        // exported is covered; an unqualified action would reach nothing that the explicit one
++        // does not, and could wake unrelated listeners.
++        runCatching {
++            context.sendBroadcast(Intent(START_AIRKAN).setPackage(AIRKAN).addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES))
++        }.onFailure { DiagLog.e("mitv airkan: send failed", it); return }
++        DiagLog.i("mitv airkan: $START_AIRKAN sent to $AIRKAN")
++    }
++}
+-- 
+2.39.5 (Apple Git-154)
+

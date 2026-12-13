@@ -1,0 +1,87 @@
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'upstream release tag to build from (e.g. v2.29); empty = UPSTREAM_REF'
+        required: false
+        default: ''
+  push:
+    paths: ['patches/**', 'scripts/**', 'UPSTREAM_REF', '.github/workflows/build.yml']
+  # To follow a new upstream release, bump UPSTREAM_REF and push. A weekly cron would also work:
+  # schedule: [{ cron: '0 3 * * 1' }]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve upstream ref (published tags only, no HEAD fallback)
+        id: ref
+        run: |
+          REF="${{ inputs.upstream_ref }}"
+          [ -n "$REF" ] || REF=$(grep -v '^\s*#' UPSTREAM_REF | head -1)
+          [ -n "$REF" ] || { echo "::error::no upstream ref"; exit 1; }
+          git ls-remote --exit-code --tags https://github.com/pengchujin/aerial-tv "refs/tags/$REF" > /dev/null \
+            || { echo "::error::$REF is not a published upstream tag"; exit 1; }
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+      - name: Clone upstream and apply patches
+        run: ./scripts/prepare.sh "${{ steps.ref.outputs.ref }}"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Stable signing key (secret DEBUG_KEYSTORE_B64 → ~/.android/debug.keystore)
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$DEBUG_KEYSTORE_B64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+          else
+            echo "::warning::DEBUG_KEYSTORE_B64 not set; every build gets a throwaway key and cannot upgrade an installed app"
+          fi
+
+      - name: Build release APKs (standard + guard)
+        run: |
+          cd src
+          ./gradlew assembleStandardRelease assembleGuardRelease
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(grep -oE 'versionName = "[^"]+"' src/app/build.gradle.kts | cut -d'"' -f2)
+          REF="${{ steps.ref.outputs.ref }}"
+          TAG="${VER}-castkick.${GITHUB_RUN_NUMBER}"
+          cp src/app/build/outputs/apk/standard/release/app-standard-release.apk "aerial-${VER}-standard-castkick.apk"
+          cp src/app/build/outputs/apk/guard/release/app-guard-release.apk "aerial-${VER}-guard-castkick.apk"
+          ls -l aerial-*.apk
+          cat > notes.md <<EOF
+          Aerial ${VER} with the MiTV cast-kick patch, applied on upstream release ${REF} (build #${GITHUB_RUN_NUMBER}).
+
+          Patch 0001: once per boot, send the broadcast PatchWall would send to start Xiaomi's cast service, so phone casting works without opening the stock launcher. The cast packages still have to be enabled once over adb:
+
+              adb shell pm enable com.duokan.airkan.tvbox
+              adb shell pm enable com.xiaomi.mitv.smartshare
+              adb shell pm enable com.xiaomi.miplay
+              adb shell pm enable com.xiaomi.mi_connect_service
+
+          Flavors: standard declares HOME; guard is for firmwares that refuse launchers — pick the one already on the TV (the guard build shows "guard" in the Control Center version). First install replaces the official app: adb uninstall app.orchard.tv, then TV=<tv-ip> APK_FILE=<apk> bash tools/install.sh (the upstream installer grants permissions and sets Home). Upgrade from an earlier castkick build: unzip -p <apk> assets/aerial-dm/31.dm > 31.dm (28.dm on Android 8 and below), adb install-multiple -r <apk> 31.dm. See the repo README for the full walk-through.
+          EOF
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Aerial ${VER} cast-kick (upstream ${REF})" --notes-file notes.md
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber aerial-*.apk
