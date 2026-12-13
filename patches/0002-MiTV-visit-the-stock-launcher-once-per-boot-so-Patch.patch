@@ -1,4 +1,4 @@
-From 1191e679d818478a4cafeb2ea9f0b83b81e099b2 Mon Sep 17 00:00:00 2001
+From cbf3a246b1f6f35264b11b8a88d3870d5a713a08 Mon Sep 17 00:00:00 2001
 From: luo <luo@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 21:35:50 +0800
 Subject: [PATCH 2/2] MiTV: visit the stock launcher once per boot so PatchWall
@@ -12,21 +12,24 @@ about 11 s into its own boot, and its re-enable flow (LaunchOtherAppsUtils,
 issue #1800) only runs while its activity is resumed — with Home Guard
 covering it 3 s after boot it never does, so the cast apps stay disabled
 and adb pm enable is refused by the firmware. Opening the stock launcher
-at any time starts the flow: an 8 s visit (Home Guard's pull-back) is
-enough and the flow finishes in the background.
+at any time starts the flow; an 8 s visit is enough and the flow finishes
+in the background.
 
 MitvAirkan now, when the cast app is disabled at boot: waits 20 s, opens
-PatchWall through its LAUNCHER entry (the HOME activity is protected by
-PatchWall's HOME_STATE signature permission; the plugin proxy starts
-freely), lets Home Guard bring Aerial back, polls until the cast app is
-enabled and then sends START_AIRKAN with FLAG_INCLUDE_STOPPED_PACKAGES.
-Enabled cast apps get only the broadcast, as before.
+the launcher through HomeGuardService.openStockLauncher (its global Home
+action is performed by the system; a plain start is refused by PatchWall's
+HOME_STATE signature permission) with the guard's allowance on, under a
+full-screen black cover that is focus- and touch-transparent — the launcher
+stays resumed and the flow runs, while the viewer sees only a black screen.
+When the cast app is enabled it waits 10 s for the flow to settle, sends
+START_AIRKAN with FLAG_INCLUDE_STOPPED_PACKAGES, brings Aerial back and
+removes the cover only afterwards, so no frame of the launcher shows.
 
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
  .../java/app/orchard/tv/guard/BootReceiver.kt |   7 +-
- .../java/app/orchard/tv/system/MitvAirkan.kt  | 154 ++++++++++++++----
- 2 files changed, 126 insertions(+), 35 deletions(-)
+ .../java/app/orchard/tv/system/MitvAirkan.kt  | 252 +++++++++++++++---
+ 2 files changed, 224 insertions(+), 35 deletions(-)
 
 diff --git a/app/src/main/java/app/orchard/tv/guard/BootReceiver.kt b/app/src/main/java/app/orchard/tv/guard/BootReceiver.kt
 index 5ec6a9b..1324704 100644
@@ -47,17 +50,27 @@ index 5ec6a9b..1324704 100644
          // Also when Aerial is the default Home: some firmwares start their own launcher at boot
          // regardless (Skyworth/Coolita 8R145, issue #43).
 diff --git a/app/src/main/java/app/orchard/tv/system/MitvAirkan.kt b/app/src/main/java/app/orchard/tv/system/MitvAirkan.kt
-index 6a03189..873087a 100644
+index 6a03189..3ee6a55 100644
 --- a/app/src/main/java/app/orchard/tv/system/MitvAirkan.kt
 +++ b/app/src/main/java/app/orchard/tv/system/MitvAirkan.kt
-@@ -1,65 +1,155 @@
+@@ -1,65 +1,253 @@
  package app.orchard.tv.system
  
 +import android.content.ComponentName
  import android.content.Context
  import android.content.Intent
 +import android.content.pm.PackageManager
++import android.graphics.Color
++import android.graphics.PixelFormat
++import android.os.Build
++import android.os.Handler
++import android.os.HandlerThread
++import android.os.Looper
 +import android.os.SystemClock
++import android.view.View
++import android.view.WindowManager
++import app.orchard.tv.MainActivity
++import app.orchard.tv.guard.HomeGuardService
  
  /**
 - * Starts Xiaomi's cast receiver at boot, so phone casting finds the TV without the stock
@@ -75,35 +88,38 @@ index 6a03189..873087a 100644
 + * On MiTV4-ANSM0 (Android 6) the firmware starts PatchWall at boot, and about 11 s in PatchWall
 + * disables twelve preinstalled apps — the cast apps among them — as a boot-time optimization.
 + * Its own boot flow enables them again and starts their services ("LaunchOtherAppsUtils", seen
-+ * in issue #1800), but that flow only runs while PatchWall's activity gets resumed: with Home
++ * in issue #1800), but that flow only runs while PatchWall's activity is resumed: with Home
 + * Guard covering the launcher three seconds after boot it never does, and the cast apps stay
 + * disabled until the stock launcher has been opened by hand. Opening it at any time starts the
-+ * flow; on this TV an 8 s visit — the time Home Guard takes to notice the launcher and step in
-+ * front — is enough, and the flow then finishes in the background: AirkanHttpService came up
-+ * about a minute after an 8 s visit (verified on MiTV4-ANSM0, 2026-12-13).
++ * flow; on this TV an 8 s visit is enough, and the flow then finishes in the background:
++ * AirkanHttpService came up about a minute after an 8 s visit (verified on MiTV4-ANSM0,
++ * 2026-12-13).
   *
 - * Only the enable step needs shell privileges (`pm enable`, done once over adb by the user);
 - * what an app can do is send the broadcast that starts the service, and this does it once per
 - * boot from the boot receiver. Everything is feature-detected: on a TV without the cast app
 - * nothing is sent, so other brands, Mi Box and Lite are untouched. Not verified on a real TV
 - * yet; the DiagLog line below shows in logcat whether and to whom the broadcast went.
-+ * So at boot: when the cast app is disabled, open the stock launcher once and let Home Guard
-+ * bring Aerial back on its own, then wait for the flow to enable the package before sending
-+ * [START_AIRKAN] (PatchWall sends one too; duplicates start an already-running service). When
-+ * the cast app is already enabled — other firmwares, or a boot where PatchWall's flow ran —
-+ * only the broadcast is sent, as in issue #1800's recipe.
++ * So at boot, when the cast app is disabled: open the stock launcher for a while, wait for the
++ * flow to enable the package, send [START_AIRKAN] (PatchWall sends one too; duplicates start an
++ * already-running service), and bring Aerial back. When the cast app is already enabled — other
++ * firmwares, or a boot where PatchWall's flow ran — only the broadcast is sent, as in issue
++ * #1800's recipe.
   *
 - * If a firmware's cast does not come back with this, open the stock launcher once and compare
 - * `adb shell logcat -d | grep -iE 'LaunchOtherAppsUtils|START_AIRKAN'`: it shows the recipe that
 - * firmware's PatchWall actually uses, and the constants here get adjusted to match.
-+ * The launcher is opened through its LAUNCHER entry, not its HOME activity: PatchWall guards
-+ * the latter with the signature permission `com.mitv.tvhome.permission.HOME_STATE`, which only
-+ * system_server holds, while its plugin proxy activity starts freely from any app (verified
-+ * from shell on MiTV4-ANSM0). This deliberately does not go through
-+ * `HomeGuardService.openStockLauncher`, whose allowance keeps the launcher in front for a
-+ * viewer-initiated visit: here the launcher only flashes, and the guard's usual pull-back is
-+ * what ends the visit. Everything is feature-detected; on a TV without PatchWall nothing is
-+ * sent or opened, so other brands and Mi Box stay untouched.
++ * The viewer never sees the launcher during this. The visit runs under a black cover window
++ * that is focus- and touch-transparent: the launcher stays resumed underneath (its flow runs),
++ * the guard's allowance keeps it in front, and the user sees a black screen instead of
++ * PatchWall's interface. The cover is removed only after Aerial's own window is back, so not
++ * one frame of the launcher shows. The visit goes through `HomeGuardService.openStockLauncher`,
++ * whose global Home action is performed by the system — PatchWall's HOME activity carries the
++ * signature permission `com.mitv.tvhome.permission.HOME_STATE`, which only system_server holds,
++ * and a plain start from an app is refused (verified on MiTV4-ANSM0); the guard's allowance,
++ * the same one the stock-launcher tile uses, is what keeps the launcher frontmost while it
++ * runs. Everything is feature-detected; on a TV without PatchWall nothing is sent or opened,
++ * so other brands and Mi Box stay untouched.
   */
  object MitvAirkan {
      /** Xiaomi's launcher; installed even when Aerial is Home. */
@@ -116,12 +132,23 @@ index 6a03189..873087a 100644
      /** The action PatchWall sends after enabling the preinstalled apps (issue #1800). */
      private const val START_AIRKAN = "com.xiaomi.milink.action.START_AIRKAN"
  
-+    /** How long after BOOT_COMPLETED to wait before visiting the stock launcher. */
++    /** How long after BOOT_COMPLETED to wait before the covered visit. */
 +    private const val VISIT_DELAY_MS = 20_000L
 +
 +    /** How long to wait for PatchWall's flow to enable the cast app before giving up. */
 +    private const val ENABLE_WAIT_MS = 180_000L
 +    private const val POLL_MS = 2_000L
++
++    /**
++     * Settle time after the cast app is enabled: PatchWall's flow keeps enabling the other
++     * packages a few seconds more (issue #1800's log spaces the enables 2 s apart), and pausing
++     * it mid-flow would strand them for this boot.
++     */
++    private const val FLOW_SETTLE_MS = 10_000L
++
++    /** How long to leave Aerial's own start before taking the cover away, so the launcher is
++        never seen between the two. */
++    private const val UNCOVER_DELAY_MS = 1_500L
 +
 +    /** The launcher's plugin proxy, the entry this firmware's stock-launcher tile opens. */
 +    private val KNOWN_LAUNCHERS =
@@ -130,8 +157,19 @@ index 6a03189..873087a 100644
 +    /** Whether the visit is already scheduled; BOOT_COMPLETED arrives once per boot. */
 +    @Volatile private var scheduled = false
 +
++    /** The black cover over the launcher's window; added and removed on [windows]. */
++    @Volatile private var cover: View? = null
++
      /**
 -     * Sends [START_AIRKAN] to [AIRKAN] when that app is installed and enabled.
++     * Window calls want a Looper thread, and the main thread is busy at boot; a thread of its
++     * own keeps the cover's timing independent of whatever Home and the guard are doing.
++     */
++    private val windows by lazy {
++        HandlerThread("AerialMitvAirkanCover").apply { isDaemon = true; start() }.let { Handler(it.looper) }
++    }
++
++    /**
 +     * Called from the boot receiver's background thread, and harmless to repeat.
       *
 -     * Cheap and harmless to repeat, so it needs no state of its own. `FLAG_INCLUDE_STOPPED_PACKAGES`
@@ -140,7 +178,7 @@ index 6a03189..873087a 100644
 -     * reaches the freshly enabled app, and why it is set here too. A broadcast to a disabled app
 -     * is never delivered; the log line then says what to do about it.
 +     * A broadcast to a disabled app is never delivered — which is why the disabled case needs the
-+     * launcher visit — and [FLAG_INCLUDE_STOPPED_PACKAGES] matters for the enabled case: enabling
++     * covered visit — and [FLAG_INCLUDE_STOPPED_PACKAGES] matters for the enabled case: enabling
 +     * a package force-stops it ("Force stopping ... pkg changed", issue #1800), and without the
 +     * flag the broadcast would not reach the freshly enabled app, which is how PatchWall reaches
 +     * it and why it is set here too.
@@ -154,7 +192,7 @@ index 6a03189..873087a 100644
 +        if (!app.enabled) {
 +            if (scheduled) return
 +            scheduled = true
-+            DiagLog.i("mitv airkan: $AIRKAN disabled; visiting the stock launcher in ${VISIT_DELAY_MS / 1000} s so PatchWall's flow can enable it")
++            DiagLog.i("mitv airkan: $AIRKAN disabled; covered visit to the stock launcher in ${VISIT_DELAY_MS / 1000} s")
 +            Thread({ visit(context) }, "AerialMitvAirkan").start()
              return
          }
@@ -163,71 +201,134 @@ index 6a03189..873087a 100644
 +        send(context)
 +    }
 +
-+    /** Visits the stock launcher once, then waits for the cast app to come alive. */
++    /** Visits the stock launcher under a black cover, then waits for the cast app to come alive. */
 +    private fun visit(context: Context) {
 +        try {
 +            Thread.sleep(VISIT_DELAY_MS)
 +        } catch (_: InterruptedException) {
-+            return
-+        }
+             return
+         }
+-        // PatchWall addresses the package explicitly (issue #1800), so a receiver that is not
+-        // exported is covered; an unqualified action would reach nothing that the explicit one
+-        // does not, and could wake unrelated listeners.
 +        val pm = context.packageManager
 +        // Something else may have enabled it meanwhile; then the broadcast alone is enough.
 +        if (enabled(pm)) {
 +            send(context)
 +            return
 +        }
-+        val component = launcherActivity(pm) ?: run {
-+            DiagLog.i("mitv airkan: no startable launcher activity in $PATCHWALL; open the stock launcher by hand once to enable the cast packages")
++        addCover(context)
++        try {
++            Thread.sleep(150)
++        } catch (_: InterruptedException) {
 +            return
 +        }
-+        DiagLog.i("mitv airkan: opening $component for a moment; Home Guard brings Aerial back")
-+        val opened = runCatching {
++        // The allowance goes on before the launcher starts: the guard would otherwise bring
++        // Aerial over it within seconds and pause PatchWall mid-flow.
++        HomeGuardService.allowStockLauncher(context)
++        val opened = HomeGuardService.openStockLauncher(PATCHWALL, startDirectly = { startLauncher(context, pm) })
++        if (!opened) {
++            DiagLog.i("mitv airkan: could not open the stock launcher; open it by hand once to enable the cast packages")
++            uncover(context)
++            return
++        }
++        DiagLog.i("mitv airkan: the stock launcher runs under the cover; waiting for PatchWall's flow to enable $AIRKAN")
++        val startedAt = SystemClock.elapsedRealtime()
++        val deadline = startedAt + ENABLE_WAIT_MS
++        var enabled = false
++        while (SystemClock.elapsedRealtime() < deadline) {
++            try {
++                Thread.sleep(POLL_MS)
++            } catch (_: InterruptedException) {
++                break
++            }
++            if (enabled(pm)) {
++                enabled = true
++                DiagLog.i("mitv airkan: $AIRKAN enabled ${SystemClock.elapsedRealtime() - startedAt} ms into the visit; letting the flow settle")
++                try {
++                    Thread.sleep(FLOW_SETTLE_MS)
++                } catch (_: InterruptedException) {
++                }
++                send(context)
++                break
++            }
++        }
++        if (!enabled) {
++            DiagLog.i("mitv airkan: $AIRKAN still disabled after ${ENABLE_WAIT_MS / 1000} s; open the stock launcher by hand once to enable the cast packages")
++        }
++        uncoverAfterAerial(context, if (enabled) "cast app enabled" else "flow did not finish")
++    }
++
++    /** Whether PatchWall's launcher activity started; tried through the LAUNCHER entry only. */
++    private fun startLauncher(context: Context, pm: PackageManager): Boolean {
++        val resolved = pm.queryIntentActivities(
++            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
++        ).filter { it.activityInfo.packageName == PATCHWALL && it.activityInfo.exported }
++            .map { ComponentName(it.activityInfo.packageName, it.activityInfo.name) }
++        val component = (resolved + KNOWN_LAUNCHERS).firstOrNull {
++            runCatching { pm.getActivityInfo(it, 0) }.getOrNull()?.exported == true
++        } ?: run {
++            DiagLog.i("mitv airkan: no startable launcher activity in $PATCHWALL")
++            return false
++        }
++        return runCatching {
 +            context.startActivity(
 +                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
 +                    .setComponent(component)
 +                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 +            )
 +        }.isSuccess
-+        if (!opened) {
-+            DiagLog.i("mitv airkan: could not open $component; open the stock launcher by hand once to enable the cast packages")
-             return
-         }
--        // PatchWall addresses the package explicitly (issue #1800), so a receiver that is not
--        // exported is covered; an unqualified action would reach nothing that the explicit one
--        // does not, and could wake unrelated listeners.
-+        val startedAt = SystemClock.elapsedRealtime()
-+        val deadline = startedAt + ENABLE_WAIT_MS
-+        while (SystemClock.elapsedRealtime() < deadline) {
-+            try {
-+                Thread.sleep(POLL_MS)
-+            } catch (_: InterruptedException) {
-+                return
-+            }
-+            if (enabled(pm)) {
-+                DiagLog.i("mitv airkan: $AIRKAN enabled ${SystemClock.elapsedRealtime() - startedAt} ms after the visit; broadcast follows")
-+                send(context)
-+                return
-+            }
-+        }
-+        DiagLog.i("mitv airkan: $AIRKAN still disabled after ${ENABLE_WAIT_MS / 1000} s; open the stock launcher by hand once to enable the cast packages")
 +    }
++
++    /**
++     * A full-screen black cover, focus- and touch-transparent: the launcher keeps the window
++     * focus (stays resumed, its flow runs) while nothing of it reaches the screen. [windows]
++     * is a Looper thread because window calls want one.
++     */
++    private fun addCover(context: Context) {
++        windows.post {
++            runCatching {
++                val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
++                val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
++                else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
++                val layout = WindowManager.LayoutParams(
++                    WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, type,
++                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
++                        or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
++                    PixelFormat.OPAQUE
++                )
++                val view = View(context)
++                view.setBackgroundColor(Color.BLACK)
++                wm.addView(view, layout)
++                cover = view
++            }.onFailure { DiagLog.e("mitv airkan: could not add the cover", it) }
++        }
++    }
++
++    private fun removeCover(context: Context) {
++        val view = cover ?: return
++        cover = null
++        windows.post {
++            runCatching {
++                (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(view)
++            }.onFailure { DiagLog.e("mitv airkan: could not remove the cover", it) }
++        }
++    }
++
++    /**
++     * Ends the visit: Aerial first, the cover second — the launcher is never seen between the
++     * two, and starting Aerial ends the guard's allowance right away.
++     */
++    private fun uncoverAfterAerial(context: Context, why: String) {
++        runCatching { context.startActivity(MainActivity.bringBackIntent(context)) }
++        windows.postDelayed({ removeCover(context) }, UNCOVER_DELAY_MS)
++        DiagLog.i("mitv airkan: visit over ($why); Aerial is coming back")
++    }
++
++    private fun uncover(context: Context) = uncoverAfterAerial(context, "the launcher did not open")
 +
 +    private fun enabled(pm: PackageManager): Boolean =
 +        runCatching { pm.getApplicationInfo(AIRKAN, 0) }.getOrNull()?.enabled == true
-+
-+    /**
-+     * The launcher's startable activity: its LAUNCHER entries, then the plugin proxy this
-+     * firmware is known to use. The HOME activity is intentionally absent — see the class comment.
-+     */
-+    private fun launcherActivity(pm: PackageManager): ComponentName? {
-+        val resolved = pm.queryIntentActivities(
-+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
-+        ).filter { it.activityInfo.packageName == PATCHWALL && it.activityInfo.exported }
-+            .map { ComponentName(it.activityInfo.packageName, it.activityInfo.name) }
-+        return (resolved + KNOWN_LAUNCHERS).firstOrNull {
-+            runCatching { pm.getActivityInfo(it, 0) }.getOrNull()?.exported == true
-+        }
-+    }
 +
 +    private fun send(context: Context) {
          runCatching {
