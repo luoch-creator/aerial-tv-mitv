@@ -1,7 +1,7 @@
 From f0becf330e1c047c4dda46addc06025ab4d205c2 Mon Sep 17 00:00:00 2001
 From: luo <luo@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 21:02:15 +0800
-Subject: [PATCH] MiTV: kick the cast service at boot
+Subject: [PATCH 1/2] MiTV: kick the cast service at boot
 
 PatchWall's boot flow enables Xiaomi's disabled preinstalled apps and sends
 com.xiaomi.milink.action.START_AIRKAN to start the Airkan TVBox service

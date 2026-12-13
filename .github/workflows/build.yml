@@ -72,12 +72,7 @@ jobs:
           cat > notes.md <<EOF
           Aerial ${VER} with the MiTV cast-kick patch, applied on upstream release ${REF} (build #${GITHUB_RUN_NUMBER}).
 
-          Patch 0001: once per boot, send the broadcast PatchWall would send to start Xiaomi's cast service, so phone casting works without opening the stock launcher. The cast packages still have to be enabled once over adb:
-
-              adb shell pm enable com.duokan.airkan.tvbox
-              adb shell pm enable com.xiaomi.mitv.smartshare
-              adb shell pm enable com.xiaomi.miplay
-              adb shell pm enable com.xiaomi.mi_connect_service
+          Patches: once per boot, see to Xiaomi's cast service so phone casting works without opening the stock launcher. When the cast app is enabled, the broadcast PatchWall would send (START_AIRKAN) goes out; when it is disabled (MiTV4-ANSM0 firmware re-disables the preinstalled apps on every boot and refuses adb pm enable), Aerial briefly opens the stock launcher through its LAUNCHER entry about 20 s after boot — Home Guard brings Aerial back after ~8 s, and PatchWall's own enable flow finishes in the background about a minute later.
 
           Flavors: standard declares HOME; guard is for firmwares that refuse launchers — pick the one already on the TV (the guard build shows "guard" in the Control Center version). First install replaces the official app: adb uninstall app.orchard.tv, then TV=<tv-ip> APK_FILE=<apk> bash tools/install.sh (the upstream installer grants permissions and sets Home). Upgrade from an earlier castkick build: unzip -p <apk> assets/aerial-dm/31.dm > 31.dm (28.dm on Android 8 and below), adb install-multiple -r <apk> 31.dm. See the repo README for the full walk-through.
           EOF
