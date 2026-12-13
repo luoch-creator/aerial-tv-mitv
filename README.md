@@ -15,7 +15,7 @@
 
 **补丁内容**:
 - **0001**:`BootReceiver` 每次开机检查投屏包,启用时发一次 `START_AIRKAN`(带 `FLAG_INCLUDE_STOPPED_PACKAGES`),按包是否存在做功能检测,非小米机器零动作
-- **0002**:投屏包处于禁用态时(该固件每次开机如此),开机 20 秒后经上游守护的 `openStockLauncher` 打开原桌面(GLOBAL_ACTION_HOME 由系统执行,绕过 HOME_STATE 签名权限),同时盖上**全屏黑色遮罩**(`FLAG_NOT_FOCUSABLE`/`NOT_TOUCHABLE`,PatchWall 保持 resumed、流程照跑,用户只见黑屏)→ 轮询等包启用 → 等 10 秒让流程收尾 → 补发广播 → 先拉回 aerial 再撤遮罩(原桌面一帧不露)→ 全程零手动,代价是开机后黑屏约 30–60 秒
+- **0002**:投屏包处于禁用态时(该固件每次开机如此),开机 20 秒后经 PatchWall 的 LAUNCHER 入口(`ProxyActivity`,无权限保护;HOME 活动受 HOME_STATE 签名权限保护)自动打开一次原桌面,**停留固定 5 秒**后把 aerial 拉回前台;流程在后台补完,约 1 分钟内投屏服务全部起来 → 补发广播。全程零手动;若 30 秒内流程未启动,自动再闪现一次
 
 ## CI 用法
 
@@ -34,7 +34,7 @@
    TV=<电视IP> APK_FILE=aerial-2.29-standard-castkick.apk bash aerial-tv/tools/install.sh
    ```
 4. 投屏包解禁:MiTV4-ANSM0 这类固件 **shell 的 `pm enable` 被拒**(SecurityException),不需要也不可行——补丁 0002 会自动闪现原桌面触发 PatchWall 的启用流程。其他固件若 shell 可用,可手动解禁一次:`adb shell pm enable com.duokan.airkan.tvbox com.xiaomi.mitv.smartshare com.xiaomi.miplay com.xiaomi.mi_connect_service`
-5. 重启电视验证:开机约 30 秒后黑屏 ~30–60 秒(遮罩下的自动访问,原桌面不可见)、aerial 自动回前,约 1–2 分钟后手机直接投屏;控制中心扫码恢复配置
+5. 重启电视验证:开机约 30–40 秒后原桌面自动出现并停留 5 秒、aerial 自动回前,约 1–2 分钟后手机直接投屏;控制中心扫码恢复配置
 
 ## 验证与排障
 
@@ -46,7 +46,7 @@ adb logcat -d | grep -E 'AerialDiag' | grep 'mitv airkan'     # 补丁每一步�
 adb shell logcat -d | grep -iE 'LaunchOtherAppsUtils|START_AIRKAN|Force stopping'
 ```
 
-开机时序(MiTV4-ANSM0 实测):BOOT_COMPLETED → aerial 接管 → 约 20 秒后黑屏(遮罩下的自动访问,原桌面不可见)→ 约 1 分钟内 `mitv airkan: ... enabled ... ms into the visit` 出现 → aerial 自动回前 → 投屏可用。若日志停在 "still disabled after 180 s",按手动兜底进一次原桌面,并把 `logcat -d` 抓下来对照调整 `MitvAirkan.kt` 常量。
+开机时序(MiTV4-ANSM0 实测):BOOT_COMPLETED → aerial 接管 → 约 20 秒后自动访问原桌面(停留 5 秒,aerial 自动回前)→ 约 1 分钟内 `mitv airkan: ... enabled; broadcast follows` 出现 → 投屏可用。若日志停在 "still disabled after 180 s" 或出现 "flow did not start after two visits",按手动兜底进一次原桌面,并把 `logcat -d` 抓下来对照调整 `MitvAirkan.kt` 常量。
 
 ## 升级
 
