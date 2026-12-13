@@ -1,4 +1,4 @@
-From ae7fd09a87e730fc23595470dfbbae96363741de Mon Sep 17 00:00:00 2001
+From f0becf330e1c047c4dda46addc06025ab4d205c2 Mon Sep 17 00:00:00 2001
 From: luo <luo@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 21:02:15 +0800
 Subject: [PATCH] MiTV: kick the cast service at boot
@@ -14,8 +14,8 @@ over adb, which an app cannot do.
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
  .../java/app/orchard/tv/guard/BootReceiver.kt |  5 ++
- .../java/app/orchard/tv/system/MitvAirkan.kt  | 67 +++++++++++++++++++
- 2 files changed, 72 insertions(+)
+ .../java/app/orchard/tv/system/MitvAirkan.kt  | 66 +++++++++++++++++++
+ 2 files changed, 71 insertions(+)
  create mode 100644 app/src/main/java/app/orchard/tv/system/MitvAirkan.kt
 
 diff --git a/app/src/main/java/app/orchard/tv/guard/BootReceiver.kt b/app/src/main/java/app/orchard/tv/guard/BootReceiver.kt
@@ -43,15 +43,14 @@ index d751f14..5ec6a9b 100644
          // A guard that is already running looks at what is in front before taking Home: by the time
 diff --git a/app/src/main/java/app/orchard/tv/system/MitvAirkan.kt b/app/src/main/java/app/orchard/tv/system/MitvAirkan.kt
 new file mode 100644
-index 0000000..22f3aa6
+index 0000000..6a03189
 --- /dev/null
 +++ b/app/src/main/java/app/orchard/tv/system/MitvAirkan.kt
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,66 @@
 +package app.orchard.tv.system
 +
 +import android.content.Context
 +import android.content.Intent
-+import android.content.pm.PackageManager
 +
 +/**
 + * Starts Xiaomi's cast receiver at boot, so phone casting finds the TV without the stock
